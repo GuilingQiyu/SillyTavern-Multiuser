@@ -10,6 +10,7 @@ import { color, getConfigValue, isValidUrl } from '../util.js';
 import { createGitClient } from '../git/client.js';
 
 const gitBackend = getConfigValue('git.backend', 'auto');
+const allowUserExtensionInstall = !!getConfigValue('extensions.allowUserInstall', true, 'boolean');
 
 /**
  * @type {Partial<import('simple-git').SimpleGitOptions>}
@@ -96,6 +97,11 @@ router.post('/install', async (request, response) => {
         if (global && !request.user.profile.admin) {
             console.error(`User ${request.user.profile.handle} does not have permission to install global extensions.`);
             return response.status(403).send('Forbidden: No permission to install global extensions.');
+        }
+
+        if (!global && !allowUserExtensionInstall && !request.user.profile.admin) {
+            console.warn(`User ${request.user.profile.handle} blocked from installing user-local extension (extensions.allowUserInstall is false).`);
+            return response.status(403).send('Forbidden: Installing third-party extensions is restricted to administrators on this server.');
         }
 
         if (!isValidUrl(url)) {

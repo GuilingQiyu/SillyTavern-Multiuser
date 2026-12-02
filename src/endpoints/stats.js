@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import readline from 'node:readline';
 
 import express from 'express';
 import writeFileAtomic from 'write-file-atomic';
 
 const readFile = fs.promises.readFile;
 const readdir = fs.promises.readdir;
+const statAsync = fs.promises.stat;
 
-import { getAllUserHandles, getUserDirectories } from '../users.js';
+import { getUserDirectories } from '../users.js';
 
 const STATS_FILE = 'stats.json';
 
@@ -27,14 +29,19 @@ const monthNames = [
     'December',
 ];
 
+const MAX_CACHED_STATS_USERS = 100;
 /**
- * @type {Map<string, Object>} The stats object for each user.
+ * @type {Map<string, Object>} The stats object for each active user (LRU-ordered).
  */
 const STATS = new Map();
 /**
- * @type {Map<string, number>} The timestamps for each user.
+ * @type {Map<string, number>} The last-saved timestamps for each user.
  */
 const TIMESTAMPS = new Map();
+/**
+ * @type {Set<string>} Tracks users with an in-progress stats recreation to prevent concurrent rebuilds.
+ */
+const RECREATING_USERS = new Set();
 
 /**
  * Convert a timestamp to an integer timestamp.
@@ -124,19 +131,23 @@ function parseTimestamp(timestamp) {
  * @returns {Promise<Object>} The aggregated stats object.
  */
 async function collectAndCreateStats(chatsPath, charactersPath) {
-    const files = await readdir(charactersPath);
+    let files;
+    try {
+        files = await readdir(charactersPath);
+    } catch {
+        return { timestamp: Date.now() };
+    }
 
     const pngFiles = files.filter((file) => file.endsWith('.png'));
-
-    let processingPromises = pngFiles.map((file) =>
-        calculateStats(chatsPath, file),
-    );
-    const statsArr = await Promise.all(processingPromises);
-
     let finalStats = {};
-    for (let stat of statsArr) {
-        finalStats = { ...finalStats, ...stat };
+
+    // Process characters sequentially with event-loop yields so large multi-hundred-MB chat histories
+    // never spike memory or starve SSE streams for other users.
+    for (const file of pngFiles) {
+        const stat = await calculateStats(chatsPath, file);
+        Object.assign(finalStats, stat);
     }
+
     // tag with timestamp on when stats were generated
     finalStats.timestamp = Date.now();
     return finalStats;
@@ -149,50 +160,64 @@ async function collectAndCreateStats(chatsPath, charactersPath) {
  * @param {string} charactersPath Path to the directory containing the character files.
  */
 export async function recreateStats(handle, chatsPath, charactersPath) {
-    console.info('Collecting and creating stats for user:', handle);
-    const stats = await collectAndCreateStats(chatsPath, charactersPath);
-    STATS.set(handle, stats);
-    await saveStatsToFile();
+    if (RECREATING_USERS.has(handle)) {
+        return;
+    }
+    RECREATING_USERS.add(handle);
+    try {
+        console.info('Collecting and creating stats for user:', handle);
+        const stats = await collectAndCreateStats(chatsPath, charactersPath);
+        setCharStats(handle, stats);
+        await saveStatsToFile();
+    } finally {
+        RECREATING_USERS.delete(handle);
+    }
 }
 
 /**
- * Loads the stats file into memory. If the file doesn't exist or is invalid,
- * initializes stats by collecting and creating them for each character.
+ * Lazily ensures a user's stats file is loaded into memory when requested.
+ * @param {string} handle User handle
+ * @param {import('../users.js').UserDirectoryList} directories User directories
+ * @returns {Promise<Object>}
+ */
+async function ensureUserStatsLoaded(handle, directories) {
+    if (STATS.has(handle)) {
+        const cached = STATS.get(handle);
+        STATS.delete(handle);
+        STATS.set(handle, cached);
+        return cached;
+    }
+
+    const statsFilePath = path.join(directories.root, STATS_FILE);
+    try {
+        const statsFileContent = await readFile(statsFilePath, 'utf-8');
+        const parsed = JSON.parse(statsFileContent);
+        STATS.set(handle, parsed);
+        TIMESTAMPS.set(handle, parsed?.timestamp || Date.now());
+        return parsed;
+    } catch (err) {
+        if (err.code === 'ENOENT' || err instanceof SyntaxError) {
+            await recreateStats(handle, directories.chats, directories.characters);
+            return STATS.get(handle) || {};
+        }
+        console.error(`Failed to load stats for ${handle}:`, err);
+        return {};
+    }
+}
+
+/**
+ * Initializes periodic stats flushing (user stats are loaded lazily on demand).
  */
 export async function init() {
-    try {
-        const userHandles = await getAllUserHandles();
-        for (const handle of userHandles) {
-            const directories = getUserDirectories(handle);
-            try {
-                const statsFilePath = path.join(directories.root, STATS_FILE);
-                const statsFileContent = await readFile(statsFilePath, 'utf-8');
-                STATS.set(handle, JSON.parse(statsFileContent));
-            } catch (err) {
-                // If the file doesn't exist or is invalid, initialize stats
-                if (err.code === 'ENOENT' || err instanceof SyntaxError) {
-                    await recreateStats(handle, directories.chats, directories.characters);
-                } else {
-                    throw err; // Rethrow the error if it's something we didn't expect
-                }
-            }
-        }
-    } catch (err) {
-        console.error('Failed to initialize stats:', err);
-    }
-    // Save stats every 5 minutes
-    setInterval(saveStatsToFile, 5 * 60 * 1000);
+    // Save dirty stats every 5 minutes
+    setInterval(saveStatsToFile, 5 * 60 * 1000).unref();
 }
+
 /**
  * Saves the current state of charStats to a file, only if the data has changed since the last save.
  */
 async function saveStatsToFile() {
-    const userHandles = await getAllUserHandles();
-    for (const handle of userHandles) {
-        if (!STATS.has(handle)) {
-            continue;
-        }
-        const charStats = STATS.get(handle);
+    for (const [handle, charStats] of [...STATS.entries()]) {
         const lastSaveTimestamp = TIMESTAMPS.get(handle) || 0;
         if (charStats.timestamp > lastSaveTimestamp) {
             try {
@@ -205,35 +230,30 @@ async function saveStatsToFile() {
             }
         }
     }
+
+    // Evict oldest clean entries so memory stays bounded regardless of total registered users
+    if (STATS.size > MAX_CACHED_STATS_USERS) {
+        for (const [handle, charStats] of STATS.entries()) {
+            if (STATS.size <= MAX_CACHED_STATS_USERS) {
+                break;
+            }
+            const lastSaveTimestamp = TIMESTAMPS.get(handle) || 0;
+            if ((charStats?.timestamp || 0) <= lastSaveTimestamp) {
+                STATS.delete(handle);
+                TIMESTAMPS.delete(handle);
+            }
+        }
+    }
 }
 
 /**
- * Attempts to save charStats to a file and then terminates the process.
- * If an error occurs during the file write, it logs the error before exiting.
+ * Attempts to save charStats to a file before process exit.
  */
 export async function onExit() {
     try {
         await saveStatsToFile();
     } catch (err) {
         console.error('Failed to write stats to file:', err);
-    }
-}
-
-/**
- * Reads the contents of a file and returns the lines in the file as an array.
- *
- * @param {string} filepath - The path of the file to be read.
- * @returns {Array<string>} - The lines in the file.
- * @throws Will throw an error if the file cannot be read.
- */
-function readAndParseFile(filepath) {
-    try {
-        let file = fs.readFileSync(filepath, 'utf8');
-        let lines = file.split('\n');
-        return lines;
-    } catch (error) {
-        console.error(`Error reading file at ${filepath}: ${error}`);
-        return [];
     }
 }
 
@@ -262,13 +282,13 @@ function countWordsInString(str) {
 }
 
 /**
- * calculateStats - Calculate statistics for a given character chat directory.
+ * calculateStats - Asynchronously calculate statistics for a given character chat directory.
  *
  * @param  {string} chatsPath The directory containing the chat files.
  * @param  {string} item     The name of the character.
- * @return {object}          An object containing the calculated statistics.
+ * @return {Promise<object>} An object containing the calculated statistics.
  */
-const calculateStats = (chatsPath, item) => {
+const calculateStats = async (chatsPath, item) => {
     const chatDir = path.join(chatsPath, item.replace('.png', ''));
     const stats = {
         total_gen_time: 0,
@@ -283,33 +303,47 @@ const calculateStats = (chatsPath, item) => {
     };
     let uniqueGenStartTimes = new Set();
 
-    if (fs.existsSync(chatDir)) {
-        const chats = fs.readdirSync(chatDir);
-        if (Array.isArray(chats) && chats.length) {
-            for (const chat of chats) {
-                const result = calculateTotalGenTimeAndWordCount(
-                    chatDir,
-                    chat,
-                    uniqueGenStartTimes,
-                );
-                stats.total_gen_time += result.totalGenTime || 0;
-                stats.user_word_count += result.userWordCount || 0;
-                stats.non_user_word_count += result.nonUserWordCount || 0;
-                stats.user_msg_count += result.userMsgCount || 0;
-                stats.non_user_msg_count += result.nonUserMsgCount || 0;
-                stats.total_swipe_count += result.totalSwipeCount || 0;
+    let chats;
+    try {
+        chats = await readdir(chatDir);
+    } catch {
+        return { [item]: stats };
+    }
 
-                const chatStat = fs.statSync(path.join(chatDir, chat));
-                stats.chat_size += chatStat.size;
-                stats.date_last_chat = Math.max(
-                    stats.date_last_chat,
-                    Math.floor(chatStat.mtimeMs),
-                );
-                stats.date_first_chat = Math.min(
-                    stats.date_first_chat,
-                    result.firstChatTime,
-                );
+    if (Array.isArray(chats) && chats.length) {
+        for (const chat of chats) {
+            const fullChatPath = path.join(chatDir, chat);
+            let chatStat;
+            try {
+                chatStat = await statAsync(fullChatPath);
+                if (!chatStat.isFile()) {
+                    continue;
+                }
+            } catch {
+                continue;
             }
+
+            const result = await calculateTotalGenTimeAndWordCount(
+                chatDir,
+                chat,
+                uniqueGenStartTimes,
+            );
+            stats.total_gen_time += result.totalGenTime || 0;
+            stats.user_word_count += result.userWordCount || 0;
+            stats.non_user_word_count += result.nonUserWordCount || 0;
+            stats.user_msg_count += result.userMsgCount || 0;
+            stats.non_user_msg_count += result.nonUserMsgCount || 0;
+            stats.total_swipe_count += result.totalSwipeCount || 0;
+
+            stats.chat_size += chatStat.size;
+            stats.date_last_chat = Math.max(
+                stats.date_last_chat,
+                Math.floor(chatStat.mtimeMs),
+            );
+            stats.date_first_chat = Math.min(
+                stats.date_first_chat,
+                result.firstChatTime,
+            );
         }
     }
 
@@ -323,24 +357,24 @@ const calculateStats = (chatsPath, item) => {
  **/
 function setCharStats(handle, stats) {
     stats.timestamp = Date.now();
+    STATS.delete(handle);
     STATS.set(handle, stats);
 }
 
 /**
- * Calculates the total generation time and word count for a chat with a character.
+ * Streams a chat file line-by-line to calculate total generation time and word counts without blocking or OOMing.
  *
  * @param {string} chatDir - The directory path where character chat files are stored.
  * @param {string} chat - The name of the chat file.
- * @returns {Object} - An object containing the total generation time, user word count, and non-user word count.
- * @throws Will throw an error if the file cannot be read or parsed.
+ * @param {Set<string>} uniqueGenStartTimes - Deduplication set.
+ * @returns {Promise<Object>}
  */
-function calculateTotalGenTimeAndWordCount(
+async function calculateTotalGenTimeAndWordCount(
     chatDir,
     chat,
     uniqueGenStartTimes,
 ) {
-    let filepath = path.join(chatDir, chat);
-    let lines = readAndParseFile(filepath);
+    const filepath = path.join(chatDir, chat);
 
     let totalGenTime = 0;
     let userWordCount = 0;
@@ -350,8 +384,16 @@ function calculateTotalGenTimeAndWordCount(
     let totalSwipeCount = 0;
     let firstChatTime = new Date('9999-12-31T23:59:59.999Z').getTime();
 
-    for (let line of lines) {
-        if (line.length) {
+    let stream;
+    let rl;
+    try {
+        stream = fs.createReadStream(filepath, { encoding: 'utf8' });
+        rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+        for await (const line of rl) {
+            if (!line.length) {
+                continue;
+            }
             try {
                 let json = JSON.parse(line);
                 if (json.mes) {
@@ -375,7 +417,6 @@ function calculateTotalGenTimeAndWordCount(
                     totalGenTime += genTime;
 
                     if (json.swipes && !json.swipe_info) {
-                        // If there are swipes but no swipe_info, estimate the genTime
                         totalGenTime += genTime * json.swipes.length;
                     }
                 }
@@ -389,11 +430,9 @@ function calculateTotalGenTimeAndWordCount(
                 }
 
                 if (json.swipes && json.swipes.length > 1) {
-                    totalSwipeCount += json.swipes.length - 1; // Subtract 1 to not count the first swipe
+                    totalSwipeCount += json.swipes.length - 1;
                     for (let i = 1; i < json.swipes.length; i++) {
-                        // Start from the second swipe
                         let swipeText = json.swipes[i];
-
                         let wordCount = countWordsInString(swipeText);
                         json.is_user
                             ? (userWordCount += wordCount)
@@ -404,7 +443,6 @@ function calculateTotalGenTimeAndWordCount(
 
                 if (json.swipe_info && json.swipe_info.length > 1) {
                     for (let i = 1; i < json.swipe_info.length; i++) {
-                        // Start from the second swipe
                         let swipe = json.swipe_info[i];
                         if (swipe.gen_started && swipe.gen_finished) {
                             totalGenTime += calculateGenTime(
@@ -415,16 +453,20 @@ function calculateTotalGenTimeAndWordCount(
                     }
                 }
 
-                // If this is the first user message, set the first chat time
                 if (json.is_user) {
-                    //get min between firstChatTime and timestampToMoment(json.send_date)
                     firstChatTime = Math.min(parseTimestamp(json.send_date), firstChatTime);
                 }
             } catch (error) {
-                console.error(`Error parsing line ${line}: ${error}`);
+                console.error(`Error parsing line in ${filepath}: ${error}`);
             }
         }
+    } catch (error) {
+        console.error(`Error reading file at ${filepath}: ${error}`);
+    } finally {
+        rl?.close();
+        stream?.destroy();
     }
+
     return {
         totalGenTime,
         userWordCount,
@@ -441,8 +483,8 @@ export const router = express.Router();
 /**
  * Handle a POST request to get the stats object
  */
-router.post('/get', function (request, response) {
-    const stats = STATS.get(request.user.profile.handle) || {};
+router.post('/get', async function (request, response) {
+    const stats = await ensureUserStatsLoaded(request.user.profile.handle, request.user.directories);
     response.send(stats);
 });
 
@@ -462,8 +504,9 @@ router.post('/recreate', async function (request, response) {
 /**
  * Handle a POST request to update the stats object
 */
-router.post('/update', function (request, response) {
+router.post('/update', async function (request, response) {
     if (!request.body) return response.sendStatus(400);
+    await ensureUserStatsLoaded(request.user.profile.handle, request.user.directories);
     setCharStats(request.user.profile.handle, request.body);
     return response.sendStatus(200);
 });

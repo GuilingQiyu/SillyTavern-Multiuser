@@ -2,6 +2,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import util from 'node:util';
 import os from 'node:os';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
@@ -669,14 +670,27 @@ export function getSessionCookieAge() {
     return undefined;
 }
 
+const scryptAsync = util.promisify(crypto.scrypt);
+
 /**
- * Hashes a password using scrypt with the provided salt.
+ * Hashes a password using scrypt with the provided salt (synchronous, kept for CLI/legacy callers).
  * @param {string} password Password to hash
  * @param {string} salt Salt to use for hashing
  * @returns {string} Hashed password
  */
 export function getPasswordHash(password, salt) {
     return crypto.scryptSync(String(password ?? '').normalize(), String(salt ?? ''), 64).toString('base64');
+}
+
+/**
+ * Asynchronously hashes a password using scrypt on the libuv worker pool so the main event loop is not blocked.
+ * @param {string} password Password to hash
+ * @param {string} salt Salt to use for hashing
+ * @returns {Promise<string>} Hashed password
+ */
+export async function getPasswordHashAsync(password, salt) {
+    const derivedKey = /** @type {Buffer} */ (await scryptAsync(String(password ?? '').normalize(), String(salt ?? ''), 64));
+    return derivedKey.toString('base64');
 }
 
 /**
@@ -958,7 +972,7 @@ async function basicUserLogin(request) {
         if (username === userHandle) {
             const user = await storage.getItem(toKey(userHandle));
             // Verify pass again here just to be sure
-            if (user && user.enabled && user.password && user.password === getPasswordHash(password, user.salt)) {
+            if (user && user.enabled && user.password && user.password === await getPasswordHashAsync(password, user.salt)) {
                 request.session.handle = userHandle;
                 request.session.version = getAccountVersion(user);
                 return true;

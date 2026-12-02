@@ -11,7 +11,7 @@ import {
     getUserAvatar,
     getAllUserHandles,
     getPasswordSalt,
-    getPasswordHash,
+    getPasswordHashAsync,
     toAvatarKey,
     getUserDirectories,
     ensureUserDirectoriesExist,
@@ -192,7 +192,7 @@ router.post('/create', requireAdminMiddleware, async (request, response) => {
         }
 
         const salt = getPasswordSalt();
-        const password = request.body.password ? getPasswordHash(request.body.password, salt) : '';
+        const password = request.body.password ? await getPasswordHashAsync(request.body.password, salt) : '';
 
         const newUser = {
             handle: handle,

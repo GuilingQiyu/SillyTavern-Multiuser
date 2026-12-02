@@ -6,7 +6,7 @@ import storage from 'node-persist';
 import express from 'express';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 
-import { getUserAvatar, toKey, getPasswordHash, getPasswordSalt, createBackupArchive, ensureUserDirectoriesExist, toAvatarKey, getAccountVersion } from '../users.js';
+import { getUserAvatar, toKey, getPasswordHashAsync, getPasswordSalt, createBackupArchive, ensureUserDirectoriesExist, toAvatarKey, getAccountVersion } from '../users.js';
 import { SETTINGS_FILE } from '../constants.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
 import { color, Cache, getConfigValue } from '../util.js';
@@ -125,14 +125,14 @@ router.post('/change-password', async (request, response) => {
             return response.status(403).json({ error: 'User is disabled' });
         }
 
-        if (!request.user.profile.admin && user.password && user.password !== getPasswordHash(request.body.oldPassword, user.salt)) {
+        if (!request.user.profile.admin && user.password && user.password !== await getPasswordHashAsync(request.body.oldPassword, user.salt)) {
             console.error('Change password failed: Incorrect password');
             return response.status(403).json({ error: 'Incorrect password' });
         }
 
         if (request.body.newPassword) {
             const salt = getPasswordSalt();
-            user.password = getPasswordHash(request.body.newPassword, salt);
+            user.password = await getPasswordHashAsync(request.body.newPassword, salt);
             user.salt = salt;
         } else {
             user.password = '';
@@ -190,7 +190,7 @@ router.post('/reset-settings', async (request, response) => {
     try {
         const password = request.body.password;
 
-        if (request.user.profile.password && request.user.profile.password !== getPasswordHash(password, request.user.profile.salt)) {
+        if (request.user.profile.password && request.user.profile.password !== await getPasswordHashAsync(password, request.user.profile.salt)) {
             console.warn('Reset settings failed: Incorrect password');
             return response.status(403).json({ error: 'Incorrect password' });
         }
@@ -270,7 +270,7 @@ router.post('/reset-step2', async (request, response) => {
             return response.status(400).json({ error: 'Missing required fields' });
         }
 
-        if (request.user.profile.password && request.user.profile.password !== getPasswordHash(request.body.password, request.user.profile.salt)) {
+        if (request.user.profile.password && request.user.profile.password !== await getPasswordHashAsync(request.body.password, request.user.profile.salt)) {
             console.warn('Reset step 2 failed: Incorrect password');
             return response.status(400).json({ error: 'Incorrect password' });
         }

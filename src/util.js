@@ -20,7 +20,7 @@ import chalk from 'chalk';
 import bytes from 'bytes';
 import { LOG_LEVELS, CHAT_COMPLETION_SOURCES, MEDIA_REQUEST_TYPE } from './constants.js';
 import { serverDirectory } from './server-directory.js';
-import { sync as writeFileAtomicSync } from 'write-file-atomic';
+import writeFileAtomic, { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { isFirefox } from './express-common.js';
 
 /**
@@ -679,6 +679,53 @@ export function removeOldBackups(directory, prefix, limit = null) {
             }
 
             fs.unlinkSync(oldest);
+        }
+    }
+}
+
+/**
+ * Asynchronously remove old backups with the given prefix from a specified directory without blocking the event loop.
+ * @param {string} directory The root directory to remove backups from.
+ * @param {string} prefix File prefix to filter backups by.
+ * @param {number?} [limit=null] Maximum number of backups to keep. If null, uses `backups.common.numberOfBackups`.
+ * @returns {Promise<void>}
+ */
+export async function removeOldBackupsAsync(directory, prefix, limit = null) {
+    const MAX_BACKUPS = limit ?? Number(getConfigValue('backups.common.numberOfBackups', 50, 'number'));
+
+    let names;
+    try {
+        names = (await fs.promises.readdir(directory)).filter(f => f.startsWith(prefix));
+    } catch {
+        return;
+    }
+
+    if (names.length <= MAX_BACKUPS) {
+        return;
+    }
+
+    const entries = await Promise.all(names.map(async (f) => {
+        const fullPath = path.join(directory, f);
+        try {
+            const st = await fs.promises.stat(fullPath);
+            return { fullPath, mtimeMs: st.mtimeMs };
+        } catch {
+            return null;
+        }
+    }));
+
+    const validEntries = entries.filter(Boolean).sort((a, b) => a.mtimeMs - b.mtimeMs);
+    while (validEntries.length > MAX_BACKUPS) {
+        const oldest = validEntries.shift();
+        if (!oldest) {
+            break;
+        }
+        try {
+            await fs.promises.unlink(oldest.fullPath);
+        } catch (err) {
+            if (err?.code !== 'ENOENT') {
+                console.warn(`Failed to unlink old backup ${oldest.fullPath}:`, err);
+            }
         }
     }
 }
@@ -1533,6 +1580,34 @@ export function tryWriteFileSync(filePath, data) {
         fs.mkdirSync(directory, { recursive: true });
     }
     writeFileAtomicSync(filePath, data, 'utf8');
+}
+
+/**
+ * Asynchronously writes to a file atomically, creating parent directories if needed.
+ * @param {string} filePath
+ * @param {string} data
+ * @returns {Promise<void>}
+ */
+export async function tryWriteFileAsync(filePath, data) {
+    const directory = path.dirname(filePath);
+    await fs.promises.mkdir(directory, { recursive: true });
+    await writeFileAtomic(filePath, data, 'utf8');
+}
+
+/**
+ * Asynchronously attempts to read a file as utf8.
+ * @param {string} filePath
+ * @returns {Promise<string|null>}
+ */
+export async function tryReadFileAsync(filePath) {
+    try {
+        return await fs.promises.readFile(filePath, 'utf8');
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            console.error(`Error reading ${filePath}: ${error.message}`);
+        }
+        return null;
+    }
 }
 
 /**

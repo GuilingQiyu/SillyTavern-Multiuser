@@ -11,7 +11,7 @@ import {
     KEY_PREFIX,
     getUserAvatar,
     toKey,
-    getPasswordHash,
+    getPasswordHashAsync,
     getPasswordSalt,
     getAllUserHandles,
     ensureUserDirectoriesExist,
@@ -38,6 +38,26 @@ const INITIAL_USER_CONTENT_TYPES = [
 ];
 
 const generateRecoveryCode = () => Array.from({ length: 6 }, () => crypto.randomInt(0, 10)).join('');
+/** @type {Set<string>} In-flight registration handles (lowercased) to prevent concurrent duplicate races */
+const pendingRegistrations = new Set();
+
+/**
+ * Resolves a stored user by exact handle first, falling back to a case-insensitive handle match.
+ * @param {string} rawHandle
+ * @returns {Promise<import('../users.js').User | undefined>}
+ */
+async function resolveUserCaseInsensitive(rawHandle) {
+    const exact = await storage.getItem(toKey(rawHandle));
+    if (exact) {
+        return exact;
+    }
+    const handles = await getAllUserHandles();
+    const matchedHandle = handles.find(h => h.toLowerCase() === rawHandle.toLowerCase());
+    if (!matchedHandle) {
+        return undefined;
+    }
+    return await storage.getItem(toKey(matchedHandle));
+}
 
 /**
  * Reads optional community prompt configuration from config.yaml.
@@ -261,12 +281,6 @@ router.post('/register', async (request, response) => {
             return response.status(400).json({ error: 'Please fill in all required fields' });
         }
 
-        const ip = getIpAddress(request, PREFER_REAL_IP_HEADER);
-        const challengeResult = await verifyHumanChallenge(request, ip);
-        if (!challengeResult.ok) {
-            return response.status(400).json({ error: challengeResult.error });
-        }
-
         if (!VALID_HANDLE_REGEX.test(cleanHandle)) {
             return response.status(400).json({ error: 'User handle can only contain letters, numbers, underscores, or hyphens, and must start with a letter or number (1-32 characters)' });
         }
@@ -275,35 +289,58 @@ router.post('/register', async (request, response) => {
             return response.status(400).json({ error: 'Password length must be between 1 and 256 characters' });
         }
 
+        const ip = getIpAddress(request, PREFER_REAL_IP_HEADER);
+        const existingLimit = await registerLimiter.get(ip);
+        if (existingLimit && existingLimit.remainingPoints <= 0) {
+            return retryAfter(response, existingLimit).status(429).send({ error: 'Too many registration attempts, please try again later' });
+        }
+
+        const challengeResult = await verifyHumanChallenge(request, ip);
+        if (!challengeResult.ok) {
+            return response.status(400).json({ error: challengeResult.error });
+        }
+
         await registerLimiter.consume(ip);
 
-        const key = toKey(cleanHandle);
-        const existingUser = await storage.getItem(key);
-        const existingHandles = await getAllUserHandles();
-
-        if (existingUser || existingHandles.some(h => h.toLowerCase() === cleanHandle.toLowerCase())) {
+        const lowerHandle = cleanHandle.toLowerCase();
+        if (pendingRegistrations.has(lowerHandle)) {
             return response.status(409).json({ error: 'User already exists' });
         }
+        pendingRegistrations.add(lowerHandle);
 
-        const directories = ensureUserDirectoriesExist(cleanHandle);
-        if (!isPathUnderParent(globalThis.DATA_ROOT, path.resolve(directories.root))) {
-            return response.status(400).json({ error: 'Invalid user handle' });
+        let newUser;
+        let directories;
+        try {
+            const key = toKey(cleanHandle);
+            const existingUser = await storage.getItem(key);
+            const existingHandles = await getAllUserHandles();
+
+            if (existingUser || existingHandles.some(h => h.toLowerCase() === lowerHandle)) {
+                return response.status(409).json({ error: 'User already exists' });
+            }
+
+            directories = ensureUserDirectoriesExist(cleanHandle);
+            if (!isPathUnderParent(globalThis.DATA_ROOT, path.resolve(directories.root))) {
+                return response.status(400).json({ error: 'Invalid user handle' });
+            }
+
+            const salt = getPasswordSalt();
+            const passwordHash = await getPasswordHashAsync(password, salt);
+
+            newUser = {
+                handle: cleanHandle,
+                name: cleanHandle,
+                created: Date.now(),
+                password: passwordHash,
+                salt: salt,
+                enabled: true,
+                admin: false,
+            };
+
+            await storage.setItem(key, newUser);
+        } finally {
+            pendingRegistrations.delete(lowerHandle);
         }
-
-        const salt = getPasswordSalt();
-        const passwordHash = getPasswordHash(password, salt);
-
-        const newUser = {
-            handle: cleanHandle,
-            name: cleanHandle,
-            created: Date.now(),
-            password: passwordHash,
-            salt: salt,
-            enabled: true,
-            admin: false,
-        };
-
-        await storage.setItem(key, newUser);
         console.info('User registered:', cleanHandle);
 
         // Initialize user default content
@@ -392,8 +429,8 @@ router.post('/login', async (request, response) => {
             return response.status(403).json({ error: 'Incorrect user handle or password', requireCaptcha: request.session.loginFailures >= 1 });
         }
 
-        /** @type {import('../users.js').User} */
-        const user = await storage.getItem(toKey(rawHandle));
+        /** @type {import('../users.js').User | undefined} */
+        const user = await resolveUserCaseInsensitive(rawHandle);
 
         if (!user) {
             console.error('Login failed: User', rawHandle, 'not found');
@@ -407,7 +444,7 @@ router.post('/login', async (request, response) => {
             return response.status(403).json({ error: 'User account is disabled' });
         }
 
-        if (user.password && user.password !== getPasswordHash(passwordInput, user.salt)) {
+        if (user.password && user.password !== await getPasswordHashAsync(passwordInput, user.salt)) {
             console.warn('Login failed: Incorrect password for', user.handle);
             request.session.loginFailures = loginFailures + 1;
             return response.status(403).json({ error: 'Incorrect user handle or password', requireCaptcha: request.session.loginFailures >= 1 });
@@ -441,8 +478,8 @@ router.post('/recover-step1', async (request, response) => {
         const ip = getIpAddress(request, PREFER_REAL_IP_HEADER);
         await recoverLimiter.consume(ip);
 
-        /** @type {import('../users.js').User} */
-        const user = await storage.getItem(toKey(rawHandle));
+        /** @type {import('../users.js').User | undefined} */
+        const user = await resolveUserCaseInsensitive(rawHandle);
 
         if (!user) {
             console.error('Recover step 1 failed: User', rawHandle, 'not found');
@@ -484,8 +521,8 @@ router.post('/recover-step2', async (request, response) => {
             return response.status(400).json({ error: 'Password length cannot exceed 256 characters' });
         }
 
-        /** @type {import('../users.js').User} */
-        const user = await storage.getItem(toKey(rawHandle));
+        /** @type {import('../users.js').User | undefined} */
+        const user = await resolveUserCaseInsensitive(rawHandle);
         const ip = getIpAddress(request, PREFER_REAL_IP_HEADER);
         const rateLimit = await recoverLimiter.get(ip);
 
@@ -513,7 +550,7 @@ router.post('/recover-step2', async (request, response) => {
 
         if (newPassword) {
             const salt = getPasswordSalt();
-            user.password = getPasswordHash(newPassword, salt);
+            user.password = await getPasswordHashAsync(newPassword, salt);
             user.salt = salt;
             await storage.setItem(toKey(user.handle), user);
         } else {

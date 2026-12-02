@@ -119,7 +119,7 @@ class DiskCache {
     }
 
     /**
-     * Verifies disk cache size and prunes it if necessary.
+     * Verifies disk cache size and prunes it asynchronously without blocking the event loop.
      * @param {import('../users.js').UserDirectoryList[]} directoriesList List of user directories
      * @returns {Promise<void>}
      */
@@ -131,15 +131,41 @@ class DiskCache {
 
             const cache = await this.instance();
             const validKeys = new Set();
+            let processedCount = 0;
+
             for (const dir of directoriesList) {
-                const files = fs.readdirSync(dir.characters, { withFileTypes: true });
-                for (const file of files.filter(f => f.isFile() && path.extname(f.name) === '.png')) {
+                let files;
+                try {
+                    files = await fsPromises.readdir(dir.characters, { withFileTypes: true });
+                } catch {
+                    continue;
+                }
+                for (const file of files) {
+                    if (!file.isFile() || path.extname(file.name) !== '.png') {
+                        continue;
+                    }
                     const filePath = path.join(dir.characters, file.name);
-                    const cacheKey = getCacheKey(filePath);
-                    validKeys.add(path.parse(cache.getDatumPath(cacheKey)).base);
+                    try {
+                        const stat = await fsPromises.stat(filePath);
+                        const cacheKey = `${filePath}-${stat.mtimeMs}`;
+                        validKeys.add(path.parse(cache.getDatumPath(cacheKey)).base);
+                    } catch {
+                        continue;
+                    }
+                    processedCount++;
+                    if (processedCount % 250 === 0) {
+                        await new Promise(resolve => setImmediate(resolve));
+                    }
                 }
             }
-            for (const key of this.hashedKeys) {
+
+            let existingKeys;
+            try {
+                existingKeys = await fsPromises.readdir(this.cachePath);
+            } catch {
+                existingKeys = [];
+            }
+            for (const key of existingKeys) {
                 if (!validKeys.has(key)) {
                     await cache.removeItem(key);
                 }

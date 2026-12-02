@@ -15,10 +15,11 @@ import {
     humanizedDateTime,
     tryParse,
     generateTimestamp,
-    removeOldBackups,
+    removeOldBackupsAsync,
     formatBytes,
-    tryWriteFileSync,
+    tryWriteFileAsync,
     tryReadFileSync,
+    tryReadFileAsync,
     tryDeleteFile,
     readFirstLine,
     isPathUnderParent,
@@ -48,30 +49,35 @@ export function getBackupKey(name) {
     return sanitized;
 }
 
+const MAX_BACKUP_THROTTLERS = 300;
+/** @type {Map<string, Promise<any>>} Per-file async write queue to prevent concurrent save races */
+const chatSaveQueues = new Map();
+
 /**
- * Saves a chat to the backups directory.
+ * Saves a chat to the backups directory asynchronously without blocking the event loop.
  * @param {string} directory The user's backup directory.
  * @param {string} name The name of the chat.
  * @param {string} data The serialized chat to save.
  * @param {string} backupPrefix The file prefix. Typically CHAT_BACKUPS_PREFIX.
- * @returns
+ * @returns {Promise<void>}
  */
-function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
+async function backupChat(directory, name, data, backupPrefix = CHAT_BACKUPS_PREFIX) {
     try {
         if (!isBackupEnabled) { return; }
         if (!fs.existsSync(directory)) {
             console.error(`The chat couldn't be backed up because no directory exists at ${directory}!`);
+            return;
         }
         name = getBackupKey(name);
 
         const backupFile = path.join(directory, `${backupPrefix}${name}_${generateTimestamp()}.jsonl`);
 
-        tryWriteFileSync(backupFile, data);
-        removeOldBackups(directory, `${backupPrefix}${name}_`);
+        await tryWriteFileAsync(backupFile, data);
+        await removeOldBackupsAsync(directory, `${backupPrefix}${name}_`);
         if (isNaN(maxTotalChatBackups) || maxTotalChatBackups < 0) {
             return;
         }
-        removeOldBackups(directory, backupPrefix, maxTotalChatBackups);
+        await removeOldBackupsAsync(directory, backupPrefix, maxTotalChatBackups);
     } catch (err) {
         console.error(`Could not backup chat for ${name}`, err);
     }
@@ -88,14 +94,42 @@ const backupFunctions = new Map();
  * swallow the throttled backup of another chat saved in the same window.
  * @param {string} handle User handle
  * @param {string} name The name of the chat, as passed to backupChat
- * @returns {typeof backupChat} Backup function
+ * @returns {import('lodash').DebouncedFunc<typeof backupChat>} Backup function
  */
 function getBackupFunction(handle, name) {
     const key = `${handle} ${name}`;
-    if (!backupFunctions.has(key)) {
-        backupFunctions.set(key, _.throttle(backupChat, throttleInterval, { leading: true, trailing: true }));
+    if (backupFunctions.has(key)) {
+        const fn = backupFunctions.get(key);
+        // Refresh insertion order for LRU eviction
+        backupFunctions.delete(key);
+        backupFunctions.set(key, fn);
+        return fn;
     }
-    return backupFunctions.get(key) || (() => { });
+
+    if (backupFunctions.size >= MAX_BACKUP_THROTTLERS) {
+        const oldestKey = backupFunctions.keys().next().value;
+        if (oldestKey !== undefined) {
+            const oldestFn = backupFunctions.get(oldestKey);
+            backupFunctions.delete(oldestKey);
+            Promise.resolve(oldestFn?.flush()).catch(() => { });
+        }
+    }
+
+    const created = _.throttle(backupChat, throttleInterval, { leading: true, trailing: true });
+    backupFunctions.set(key, created);
+    return created;
+}
+
+/**
+ * Flushes all pending throttled chat backups before server shutdown.
+ * @returns {Promise<void>}
+ */
+export async function flushChatBackups() {
+    const pending = [];
+    for (const func of backupFunctions.values()) {
+        pending.push(Promise.resolve(func.flush()).catch(() => { }));
+    }
+    await Promise.all(pending);
 }
 
 /**
@@ -530,31 +564,39 @@ class IntegrityMismatchError extends Error {
  * @param {string} backupDirectory Passed to backupChat.
  */
 export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory) {
-    const jsonlData = chatData?.map(m => JSON.stringify(m)).join('\n');
+    const resolvedPath = path.resolve(filePath);
+    const previousOp = chatSaveQueues.get(resolvedPath) ?? Promise.resolve();
 
-    const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
-    const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
+    const currentOp = previousOp.catch(() => { }).then(async () => {
+        const jsonlData = chatData?.map(m => JSON.stringify(m)).join('\n');
 
-    if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
-        throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
-    }
+        const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
+        const chatIntegritySlug = doIntegrityCheck ? chatData?.[0]?.chat_metadata?.integrity : undefined;
 
-    // A confirmed overwrite (skipIntegrityCheck === true) replaces the existing chat file,
-    // which would permanently destroy the previous content. Before the file is overwritten,
-    // snapshot its current bytes so the user can always restore the pre-overwrite state.
-    // This must run synchronously (bypassing the throttled backup function) to guarantee the
-    // snapshot is on disk before the overwrite below. The dedicated prefix keeps these
-    // snapshots separate from regular backups while still being listable and restorable
-    // through the backup browser (they start with the CHAT_BACKUPS_PREFIX guard).
-    if (skipIntegrityCheck) {
-        const previousContent = tryReadFileSync(filePath);
-        if (previousContent) {
-            backupChat(backupDirectory, cardName, previousContent, 'chat_pre_overwrite_');
+        if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
+            throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
+        }
+
+        // Snapshot existing bytes asynchronously before a forced overwrite
+        if (skipIntegrityCheck) {
+            const previousContent = await tryReadFileAsync(filePath);
+            if (previousContent) {
+                await backupChat(backupDirectory, cardName, previousContent, 'chat_pre_overwrite_');
+            }
+        }
+
+        await tryWriteFileAsync(filePath, jsonlData);
+        await Promise.resolve(getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData));
+    });
+
+    chatSaveQueues.set(resolvedPath, currentOp);
+    try {
+        await currentOp;
+    } finally {
+        if (chatSaveQueues.get(resolvedPath) === currentOp) {
+            chatSaveQueues.delete(resolvedPath);
         }
     }
-
-    tryWriteFileSync(filePath, jsonlData);
-    getBackupFunction(handle, cardName)(backupDirectory, cardName, jsonlData);
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {
@@ -604,7 +646,21 @@ export function getChatData(chatFilePath) {
     return chatData;
 }
 
-router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
+/**
+ * Asynchronously gets the chat as an array of parsed message objects without blocking the event loop.
+ * @param {string} chatFilePath The full chat file path.
+ * @returns {Promise<Array>}
+ */
+export async function getChatDataAsync(chatFilePath) {
+    const chatJSON = (await tryReadFileAsync(chatFilePath)) ?? '';
+    if (chatJSON.length > 0) {
+        return chatJSON.split('\n').map(line => tryParse(line)).filter(x => x);
+    }
+    console.warn(`File not found: ${chatFilePath}. The chat does not exist or is empty.`);
+    return [];
+}
+
+router.post('/get', validateAvatarUrlMiddleware, async function (request, response) {
     try {
         const dirName = String(request.body.avatar_url).replace('.png', '');
         const directoryPath = path.join(request.user.directories.chats, dirName);
@@ -615,7 +671,7 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
 
         //if no chat dir for the character is found, make one with the character name
         if (!chatDirExists) {
-            fs.mkdirSync(directoryPath);
+            await fs.promises.mkdir(directoryPath, { recursive: true });
             return response.send({});
         }
 
@@ -626,7 +682,7 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
-        return response.send(getChatData(chatFilePath));
+        return response.send(await getChatDataAsync(chatFilePath));
     } catch (error) {
         console.error(error);
         return response.send({});
@@ -668,6 +724,10 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
 
 router.post('/delete', validateAvatarUrlMiddleware, function (request, response) {
     try {
+        if (!request.body || typeof request.body.chatfile !== 'string' || !request.body.chatfile.trim()) {
+            return response.sendStatus(400);
+        }
+
         if (!path.extname(request.body.chatfile)) {
             request.body.chatfile += '.jsonl';
         }
@@ -884,7 +944,7 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
     }
 });
 
-router.post('/group/get', (request, response) => {
+router.post('/group/get', async (request, response) => {
     if (!request.body || !request.body.id) {
         return response.sendStatus(400);
     }
@@ -892,7 +952,7 @@ router.post('/group/get', (request, response) => {
     const id = request.body.id;
     const chatFilePath = path.join(request.user.directories.groupChats, sanitize(`${id}.jsonl`));
 
-    return response.send(getChatData(chatFilePath));
+    return response.send(await getChatDataAsync(chatFilePath));
 });
 
 router.post('/group/info', async (request, response) => {

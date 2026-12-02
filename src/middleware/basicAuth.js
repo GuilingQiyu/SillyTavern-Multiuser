@@ -6,7 +6,7 @@ import { Buffer } from 'node:buffer';
 import path from 'node:path';
 import storage from 'node-persist';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
-import { getAllUserHandles, toKey, getPasswordHash } from '../users.js';
+import { getAllUserHandles, toKey, getPasswordHashAsync } from '../users.js';
 import { getConfigValue, safeReadFileSync } from '../util.js';
 import { getIpAddress, retryAfter } from '../express-common.js';
 
@@ -64,7 +64,7 @@ const basicAuthMiddleware = async function (request, response, callback) {
             for (const userHandle of userHandles) {
                 if (username === userHandle) {
                     const user = await storage.getItem(toKey(userHandle));
-                    if (user && user.enabled && (user.password && user.password === getPasswordHash(password, user.salt))) {
+                    if (user && user.enabled && (user.password && user.password === await getPasswordHashAsync(password, user.salt))) {
                         await basicAuthLimiter.delete(ip);
                         return callback();
                     }

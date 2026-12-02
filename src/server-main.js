@@ -17,6 +17,7 @@ import multer from 'multer';
 import responseTime from 'response-time';
 import helmet from 'helmet';
 import bodyParser from 'body-parser';
+import bytes from 'bytes';
 
 // local library imports
 import './fetch-patch.js';
@@ -72,6 +73,7 @@ import { checkForNewContent } from './endpoints/content-manager.js';
 import { init as settingsInit } from './endpoints/settings.js';
 import { redirectDeprecatedEndpoints, ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { diskCache } from './endpoints/characters.js';
+import { flushChatBackups } from './endpoints/chats.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 
@@ -107,8 +109,11 @@ app.use(helmet({
 app.use(compression());
 app.use(responseTime());
 
-app.use(bodyParser.json({ limit: '500mb' }));
-app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
+const requestBodyLimit = String(getConfigValue('performance.requestBodyLimit', '100mb') || '100mb');
+const requestBodyBytes = bytes.parse(requestBodyLimit) || (100 * 1024 * 1024);
+
+app.use(bodyParser.json({ limit: requestBodyLimit }));
+app.use(bodyParser.urlencoded({ extended: true, limit: requestBodyLimit }));
 
 // CORS Settings //
 const corsEnabled = getConfigValue('cors.enabled', true, 'boolean');
@@ -272,7 +277,7 @@ if (cliArgs.enableCorsProxy) {
 
 // File uploads
 const uploadsPath = path.join(cliArgs.dataRoot, UPLOADS_DIRECTORY);
-app.use(multer({ dest: uploadsPath, limits: { fieldSize: 500 * 1024 * 1024 } }).single('avatar'));
+app.use(multer({ dest: uploadsPath, limits: { fieldSize: requestBodyBytes } }).single('avatar'));
 app.use(multerMonkeyPatch);
 
 app.get('/version', async function (_, response) {
@@ -307,7 +312,10 @@ async function preSetupTasks() {
     const directories = await getUserDirectoriesList();
     await migrateGroupChatsMetadataFormat(directories);
     await checkForNewContent(directories);
-    await diskCache.verify(directories);
+    // Run initial character diskCache verification asynchronously in the background after boot
+    setImmediate(() => {
+        diskCache.verify(directories).catch(err => console.error('Background diskCache verify error:', err));
+    });
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();
@@ -323,6 +331,7 @@ async function preSetupTasks() {
     const exitProcess = async () => {
         if (isExiting) return;
         isExiting = true;
+        await flushChatBackups();
         await statsOnExit();
         if (typeof cleanupPlugins === 'function') {
             await cleanupPlugins();
