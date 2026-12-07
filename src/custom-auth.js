@@ -15,12 +15,14 @@ function validateParameters(body, managed, auth) {
         if (typeof body[field] !== 'string') throw new CustomAuthError(`${field} must be YAML text.`);
         let value;
         try { value = yaml.parse(body[field]); } catch { throw new CustomAuthError(`Invalid YAML in ${field}.`); }
+        if (value === null || value === undefined) continue;
         if (field === 'custom_exclude_body') {
-            if (value === null || !['object', 'string'].includes(typeof value)) throw new CustomAuthError(`${field} must contain field names.`);
+            if (!['object', 'string'].includes(typeof value)) throw new CustomAuthError(`${field} must contain field names.`);
             continue;
         }
-        const mappings = Array.isArray(value) ? value : [value];
-        if (mappings.some(item => !item || typeof item !== 'object' || Array.isArray(item))) throw new CustomAuthError(`${field} must be a YAML mapping or an array of mappings.`);
+        const mappings = (Array.isArray(value) ? value : [value]).filter(item => item !== null && item !== undefined);
+        if (mappings.length === 0) continue;
+        if (mappings.some(item => typeof item !== 'object' || Array.isArray(item))) throw new CustomAuthError(`${field} must be a YAML mapping or an array of mappings.`);
         const keys = mappings.flatMap(item => Object.keys(item));
         if (managed && field === 'custom_include_headers' && keys.some(key => /^(authorization|proxy-authorization|x-api-key|api-key|cookie|set-cookie)$/i.test(key))) {
             throw new CustomAuthError('Credential headers are reserved for the core key picker.');

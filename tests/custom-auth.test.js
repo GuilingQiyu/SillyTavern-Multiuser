@@ -129,6 +129,14 @@ describe('exact per-account Custom credentials', () => {
         expect(response.status).toBe(400);
         expect(upstream).not.toHaveBeenCalled();
     });
+    test.each([
+        { custom_include_headers: '# X-Comment-Only: 1', custom_include_body: '#enable_thinking: true\n#thinking_budget: 8192', custom_exclude_body: '# frequency_penalty' },
+        { custom_include_headers: '   \n  ', custom_include_body: '  \n# just a comment\n  ', custom_exclude_body: '   ' },
+    ])('comment-only and whitespace-only YAML parameter fields are treated as no-op: %j', async fields => {
+        const response = await post('/chat/generate', { ...fields, chat_completion_source: 'custom', custom_url: endpoint, custom_auth: envelope(reference()), messages: [{ role: 'user', content: 'Hi' }], model: 'model' });
+        expect(response.status).toBe(200);
+        expect(upstream).toHaveBeenCalledTimes(1);
+    });
     test('credential-bearing requests refuse redirects', async () => {
         upstream.mockImplementation(async (url, options) => {
             if (options.redirect === 'error') throw new Error('Redirect refused');
