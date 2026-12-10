@@ -215,4 +215,15 @@ describe('resolved connection state', () => {
         expect(() => settingsForCustomRequest(active, snapshot, { custom_url: 'https://different.test/v1' })).toThrow('explicit credential');
         expect(() => settingsForCustomRequest(active, snapshot, { chat_completion_source: 'openai' })).toThrow('source');
     });
+    test('legacy prompt-post-processing "none" normalizes to empty string while strict mode still rejects it', () => {
+        expect(captureCustomFields({ custom_prompt_post_processing: 'none' }, true).custom_prompt_post_processing).toBe('');
+        expect(() => captureCustomFields({ custom_prompt_post_processing: 'none' }, false)).toThrow('Unsupported Custom prompt post-processing.');
+        expect(() => captureCustomFields({ custom_prompt_post_processing: 'invalid' }, true)).toThrow('Unsupported Custom prompt post-processing.');
+
+        const settings = manual();
+        const a = registerCustomProvider(owner, 'a', definition());
+        switchCustomProvider(settings, a.id);
+        const legacy = resolveLegacyCustomConnection(settings, { api: 'custom', 'api-url': 'https://api.siliconflow.cn/v1', 'prompt-post-processing': 'none' });
+        expect(legacy.settings.custom_prompt_post_processing).toBe('');
+    });
 });

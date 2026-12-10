@@ -73,6 +73,7 @@ export function normalizeAuth(value) {
 export function captureCustomFields(settings, legacy = false) {
     const result = Object.fromEntries(CUSTOM_CONNECTION_FIELDS.map(field => [field, text(settings[field] ?? '', field)]));
     if (legacy && result.custom_prompt_post_processing === 'claude') result.custom_prompt_post_processing = 'merge';
+    if (legacy && result.custom_prompt_post_processing === 'none') result.custom_prompt_post_processing = '';
     if (!postProcessing.includes(result.custom_prompt_post_processing)) throw new Error('Unsupported Custom prompt post-processing.');
     return result;
 }
